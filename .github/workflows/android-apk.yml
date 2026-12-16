@@ -1,0 +1,189 @@
+name: Build FORTUNE (Android APK and iPhone web app)
+
+on:
+  push:
+    paths:
+      - "**.zip"
+      - ".github/workflows/**"
+  workflow_dispatch:
+    inputs:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atlas-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Locate and extract source ZIP, find project root
+        id: locate
+        run: |
+            #!/usr/bin/env bash
+            # Finds the source ZIP in the repo, extracts it, and prints the project root.
+            # Usage: locate-project.sh <repo-dir> <extract-dir>   (writes root=... to $GITHUB_OUTPUT if set)
+            set -euo pipefail
+            REPO="$GITHUB_WORKSPACE"; OUT="$RUNNER_TEMP/atlas-src"
+            rm -rf "$OUT"; mkdir -p "$OUT"
+
+            # 1) Prefer an already-unpacked project at the repo root (e.g. after a manual push of the source tree).
+            # 2) Otherwise take the most recently committed *.zip.
+            ZIP=""
+            while IFS= read -r f; do
+              ts=$(git -C "$REPO" log -1 --format=%ct -- "$f" 2>/dev/null || echo 0); ts=${ts:-0}
+              echo "$ts $f"
+            done < <(cd "$REPO" && find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' -not -path '*/node_modules/*' | sed 's|^\./||') | sort -rn > "$OUT/.zips" || true
+
+            if [ -s "$OUT/.zips" ]; then
+              ZIP=$(head -n1 "$OUT/.zips" | cut -d' ' -f2-)
+              echo "Using source archive: $ZIP"
+              unzip -q -o "$REPO/$ZIP" -d "$OUT/src" || { echo "::error::Could not extract $ZIP (is it a valid ZIP?)"; exit 1; }
+              SEARCH="$OUT/src"
+            elif [ -f "$REPO/package.json" ]; then
+              echo "No ZIP found; using project files in the repository root."
+              SEARCH="$REPO"
+            else
+              echo "::error::No source ZIP and no package.json found in the repository. Upload the source ZIP to the repository root."; exit 1
+            fi
+
+            # Project root = shallowest folder with package.json + capacitor config + client/ and no node_modules above it.
+            ROOT=""
+            while IFS= read -r pj; do
+              d=$(dirname "$pj")
+              if [ -f "$d/capacitor.config.ts" ] || [ -f "$d/capacitor.config.json" ]; then ROOT="$d"; break; fi
+            done < <(find "$SEARCH" -maxdepth 5 -name package.json -not -path '*/node_modules/*' | awk '{print length($0) " " $0}' | sort -n | cut -d' ' -f2-)
+            if [ -z "$ROOT" ]; then
+              echo "::error::Found no folder containing both package.json and capacitor.config.(ts|json). Archive layout:"; (cd "$SEARCH" && find . -maxdepth 3 -not -path '*/node_modules/*' | head -60); exit 1
+            fi
+            ROOT=$(cd "$ROOT" && pwd)
+            echo "Project root: $ROOT"
+            [ -n "${GITHUB_OUTPUT:-}" ] && echo "root=$ROOT" >> "$GITHUB_OUTPUT" || true
+            echo "$ROOT" > "$OUT/root.txt"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: pnpm install --no-frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/install.log"
+
+      - name: Build web app for iPhone / browser (GitHub Pages path)
+        working-directory: ${{ steps.locate.outputs.root }}
+        env:
+          VITE_BASE: /${{ github.event.repository.name }}/
+        run: |
+          pnpm exec vite build 2>&1 | tee "$RUNNER_TEMP/web-build.log"
+          test -f dist/public/index.html || { echo "::error::Web build produced no index.html"; exit 1; }
+          test -f dist/public/particle-portrait.html || { echo "::error::Particle companion missing from build"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/pages" && rm -rf "$RUNNER_TEMP/pages"/* && cp -r dist/public/. "$RUNNER_TEMP/pages/"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/pages
+
+      - name: Build web app for Android (root path)
+        working-directory: ${{ steps.locate.outputs.root }}
+        env:
+          VITE_BASE: /
+        run: pnpm exec vite build 2>&1 | tee "$RUNNER_TEMP/web-build-android.log"
+
+      - name: Create Android project, add background-speech plugins, sync
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          [ -d android ] || pnpm exec cap add android
+          NATIVE=no
+          if pnpm add @capacitor-community/text-to-speech @capawesome-team/capacitor-android-foreground-service 2>&1 | tee -a "$RUNNER_TEMP/cap.log"; then
+            NATIVE=yes
+            python3 - android/app/src/main/AndroidManifest.xml <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if "FOREGROUND_SERVICE_MEDIA_PLAYBACK" not in s:
+              perms = ('<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n'
+                       '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n'
+                       '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+                       '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n'
+                       '    <queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>\n    ')
+              s = s.replace("<application", perms + "<application", 1)
+              svc = ('<service android:name="io.capawesome.capacitorjs.plugins.foregroundservice.AndroidForegroundService" android:foregroundServiceType="mediaPlayback" android:exported="false" />\n'
+                     '        <service android:name="io.capawesome.capacitorjs.plugins.foregroundservice.NotificationActionService" android:exported="false" />\n    ')
+              s = s.replace("</application>", svc + "</application>", 1)
+              open(p, "w").write(s)
+          PY
+          else
+            echo "::warning::Native background-speech plugins could not be installed; the app will use Gemini audio instead."
+          fi
+          echo "$NATIVE" > "$RUNNER_TEMP/native.txt"
+          pnpm exec cap sync android 2>&1 | tee -a "$RUNNER_TEMP/cap.log"
+
+      - name: Build debug APK (retries without native plugins if they break the build)
+        working-directory: ${{ steps.locate.outputs.root }}/android
+        run: |
+          chmod +x gradlew
+          if ! ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then
+            if [ "$(cat "$RUNNER_TEMP/native.txt")" = "yes" ]; then
+              echo "::warning::Build failed with the native speech plugins. Retrying without them."
+              cd .. && pnpm remove @capacitor-community/text-to-speech @capawesome-team/capacitor-android-foreground-service && pnpm exec cap sync android 2>&1 | tee -a "$RUNNER_TEMP/cap.log"
+              cd android && ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle-retry.log"
+            else exit 1; fi
+          fi
+
+      - name: Collect APK
+        run: |
+          APK=$(find "${{ steps.locate.outputs.root }}/android" -name '*.apk' -path '*outputs/apk*' | head -n1)
+          [ -n "$APK" ] || { echo "::error::Gradle finished but no APK was found."; exit 1; }
+          mkdir -p out && cp "$APK" out/FORTUNE-debug.apk
+          echo "APK ready: download FORTUNE-debug-apk from Artifacts." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FORTUNE-debug-apk
+          path: out/FORTUNE-debug.apk
+          if-no-files-found: error
+
+      - name: Report build failure
+        if: failure()
+        run: |
+          echo "::error::Build failed. Last lines of each log are below; full logs are in the 'build-logs' artifact."
+          for f in install web-build web-build-android cap gradle gradle-retry; do
+            [ -f "$RUNNER_TEMP/$f.log" ] && { echo "::group::$f.log (last 60 lines)"; tail -n 60 "$RUNNER_TEMP/$f.log"; echo "::endgroup::"; } || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
+
+  deploy-iphone-web:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true   # APK still succeeds if Pages is not enabled yet
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
