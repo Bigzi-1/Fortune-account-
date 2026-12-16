@@ -1,0 +1,107 @@
+name: Build Android APK
+
+on:
+  push:
+    paths:
+      - "**.zip"
+      - ".github/workflows/android-apk.yml"
+      - ".github/scripts/**"
+  workflow_dispatch:
+    inputs:
+      api_base:
+        description: "Hosted server URL for the AI Teacher (optional, e.g. https://academy.example.com)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VITE_API_BASE: ${{ github.event.inputs.api_base || vars.VITE_API_BASE || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed to pick the most recently committed ZIP
+
+      - name: Locate and extract source ZIP, find project root
+        id: locate
+        run: |
+          if [ ! -f .github/scripts/locate-project.sh ]; then
+            echo "::error::.github/scripts/locate-project.sh is missing. Upload the whole .github folder from the delivery bundle."; exit 1
+          fi
+          bash .github/scripts/locate-project.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/atlas-src"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.18.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: pnpm install --no-frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/install.log"
+
+      - name: Build web app
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          pnpm exec vite build 2>&1 | tee "$RUNNER_TEMP/web-build.log"
+          test -f dist/public/index.html || { echo "::error::Web build produced no dist/public/index.html"; exit 1; }
+          test -f dist/public/particle-portrait.html || { echo "::error::Particle companion missing from build output"; exit 1; }
+
+      - name: Create Android project and sync web assets
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          [ -d android ] || pnpm exec cap add android
+          pnpm exec cap sync android 2>&1 | tee "$RUNNER_TEMP/cap.log"
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.root }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+
+      - name: Collect APK
+        id: apk
+        run: |
+          APK=$(find "${{ steps.locate.outputs.root }}/android" -name '*.apk' -path '*outputs/apk*' | head -n1)
+          [ -n "$APK" ] || { echo "::error::Gradle finished but no APK was found."; exit 1; }
+          mkdir -p out && cp "$APK" out/ATLAS-Academy-debug.apk
+          ls -la out
+          echo "### APK built" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download **ATLAS-Academy-debug.apk** from the Artifacts section of this run." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ATLAS-Academy-debug-apk
+          path: out/ATLAS-Academy-debug.apk
+          if-no-files-found: error
+
+      - name: Report build failure
+        if: failure()
+        run: |
+          echo "::error::Build failed. Last lines of each log are below; full logs are in the uploaded 'build-logs' artifact."
+          for f in install web-build cap gradle; do
+            [ -f "$RUNNER_TEMP/$f.log" ] && { echo "::group::$f.log (last 60 lines)"; tail -n 60 "$RUNNER_TEMP/$f.log"; echo "::endgroup::"; } || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
