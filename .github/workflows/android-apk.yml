@@ -85,25 +85,27 @@ jobs:
         working-directory: ${{ steps.locate.outputs.root }}
         run: pnpm install --no-frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/install.log"
 
-      - name: Build web app for iPhone / browser (GitHub Pages path)
+      - name: Build web app (relative paths, works on Pages, Netlify and inside the APK)
         working-directory: ${{ steps.locate.outputs.root }}
         env:
-          VITE_BASE: /${{ github.event.repository.name }}/
+          VITE_BASE: ./
         run: |
           pnpm exec vite build 2>&1 | tee "$RUNNER_TEMP/web-build.log"
           test -f dist/public/index.html || { echo "::error::Web build produced no index.html"; exit 1; }
           test -f dist/public/particle-portrait.html || { echo "::error::Particle companion missing from build"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/pages" && rm -rf "$RUNNER_TEMP/pages"/* && cp -r dist/public/. "$RUNNER_TEMP/pages/"
+          rm -rf "$RUNNER_TEMP/web" && mkdir -p "$RUNNER_TEMP/web" && cp -r dist/public/. "$RUNNER_TEMP/web/"
+
+      - name: Upload iPhone web app (zip it, or host it anywhere)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FORTUNE-iphone-web-app
+          path: ${{ runner.temp }}/web
+          if-no-files-found: error
 
       - uses: actions/upload-pages-artifact@v3
+        if: vars.PAGES_ENABLED == 'true'
         with:
-          path: ${{ runner.temp }}/pages
-
-      - name: Build web app for Android (root path)
-        working-directory: ${{ steps.locate.outputs.root }}
-        env:
-          VITE_BASE: /
-        run: pnpm exec vite build 2>&1 | tee "$RUNNER_TEMP/web-build-android.log"
+          path: ${{ runner.temp }}/web
 
       - name: Create Android project, add background-speech plugins, sync
         working-directory: ${{ steps.locate.outputs.root }}
@@ -176,8 +178,8 @@ jobs:
 
   deploy-iphone-web:
     needs: build
+    if: vars.PAGES_ENABLED == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: true   # APK still succeeds if Pages is not enabled yet
     permissions:
       pages: write
       id-token: write
